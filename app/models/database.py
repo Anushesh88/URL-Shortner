@@ -1,4 +1,5 @@
 from typing import AsyncGenerator
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import declarative_base
 
@@ -74,4 +75,7 @@ async def get_read_db() -> AsyncGenerator[AsyncSession, None]:
 async def init_db():
     """Creates database tables if they do not already exist."""
     async with primary_engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            # API nodes start together; only one may create tables at a time
+            await conn.execute(text("SELECT pg_advisory_xact_lock(727001)"))
         await conn.run_sync(Base.metadata.create_all)

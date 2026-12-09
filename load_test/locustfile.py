@@ -1,73 +1,48 @@
+"""Mixed traffic over real HTTP: 85% redirects, 15% creates.
+
+Only 302 and 201 count as success, so a 429 is a failure. Start the cluster with
+docker-compose.loadtest.yml, or most requests from one machine will be rate limited.
+
+    locust -f load_test/locustfile.py --headless -u 100 -r 50 -t 60s --host http://localhost
+"""
 import random
-from locust import HttpUser, task, between
+
+from locust import HttpUser, between, events, task
+import requests
+
+codes = []
+
+
+@events.test_start.add_listener
+def seed_urls(environment, **kwargs):
+    """Creates the links to redirect to, outside the measured traffic."""
+    if type(environment.runner).__name__ == "MasterRunner":
+        return
+    for i in range(100):
+        res = requests.post(
+            f"{environment.host}/shorten", json={"long_url": f"https://example.com/seed/{i}"}, timeout=10
+        )
+        res.raise_for_status()
+        codes.append(res.json()["short_code"])
 
 
 class URLShortenerUser(HttpUser):
-    """Simulates realistic production traffic against the URL Shortener & Rate Limiter."""
-
     wait_time = between(0.05, 0.2)
-    sample_codes = []
 
-    def on_start(self):
-        """Seed a few URLs to build an initial cache for redirect testing."""
-        if not URLShortenerUser.sample_codes:
-            for i in range(10):
-                target = f"https://example.com/page-{i}-{random.randint(1000, 9999)}"
-                with self.client.post("/shorten", json={"long_url": target}, catch_response=True) as resp:
-                    if resp.status_code == 201:
-                        code = resp.json().get("short_code")
-                        URLShortenerUser.sample_codes.append(code)
+    def _expect(self, status, method, path, **kwargs):
+        with self.client.request(
+            method, path, allow_redirects=False, catch_response=True, **kwargs
+        ) as res:
+            if res.status_code == status:
+                res.success()
+            else:
+                res.failure(f"HTTP {res.status_code}")
 
-    @task(80)
-    def test_redirect_hot_path(self):
-        """Simulates 80% read traffic: redirecting via short code (Cache-aside)."""
-        if URLShortenerUser.sample_codes:
-            code = random.choice(URLShortenerUser.sample_codes)
-            with self.client.get(
-                f"/{code}",
-                name="/{code} (Redirect)",
-                allow_redirects=False,
-                catch_response=True,
-            ) as response:
-                if response.status_code in [302, 200]:
-                    response.success()
-                elif response.status_code == 429:
-                    # Expected if rate limit kicked in
-                    response.success()
-                else:
-                    response.failure(f"Unexpected status code: {response.status_code}")
+    @task(85)
+    def redirect(self):
+        self._expect(302, "GET", f"/{random.choice(codes)}", name="GET /{code}")
 
     @task(15)
-    def test_shorten_write_path(self):
-        """Simulates 15% write traffic: generating new short URLs."""
-        random_id = random.randint(10000, 999999)
-        payload = {"long_url": f"https://news.ycombinator.com/item?id={random_id}"}
-        with self.client.post(
-            "/shorten",
-            json=payload,
-            name="/shorten (Create)",
-            catch_response=True,
-        ) as response:
-            if response.status_code == 201:
-                code = response.json().get("short_code")
-                if code and len(URLShortenerUser.sample_codes) < 100:
-                    URLShortenerUser.sample_codes.append(code)
-                response.success()
-            elif response.status_code == 429:
-                response.success()
-            else:
-                response.failure(f"Shorten failed: {response.status_code}")
-
-    @task(5)
-    def test_burst_rate_limiting(self):
-        """Simulates 5% burst traffic designed to trigger and verify rate limiter throttling."""
-        # Use dedicated burst client key
-        headers = {"X-API-Key": f"burst-user-{random.randint(1, 3)}"}
-        for _ in range(12):
-            with self.client.get(
-                "/health",
-                headers=headers,
-                name="/health (Burst Probe)",
-                catch_response=True,
-            ) as resp:
-                resp.success()
+    def create(self):
+        url = f"https://example.com/item/{random.randint(1, 10**9)}"
+        self._expect(201, "POST", "/shorten", json={"long_url": url}, name="POST /shorten")

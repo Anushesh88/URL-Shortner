@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   # Primary PostgreSQL Persistence
   postgres:
@@ -53,6 +51,7 @@ services:
     restart: always
     environment:
       WORKER_ID: 1
+      RUN_CLICK_DRAINER: "false"  # click-worker does this
       DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@postgres:5432/url_shortener
       REDIS_URL: redis://redis1:6379/0
       REDIS_NODES: redis://redis1:6379/0,redis://redis2:6379/0
@@ -75,6 +74,7 @@ services:
     restart: always
     environment:
       WORKER_ID: 2
+      RUN_CLICK_DRAINER: "false"  # click-worker does this
       DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@postgres:5432/url_shortener
       REDIS_URL: redis://redis1:6379/0
       REDIS_NODES: redis://redis1:6379/0,redis://redis2:6379/0

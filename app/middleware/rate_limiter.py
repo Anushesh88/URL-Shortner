@@ -1,7 +1,8 @@
 import ipaddress
 import logging
+import math
 import os
-import time
+import uuid
 from typing import Optional
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -95,98 +96,83 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         }
 
     def _get_client_identifier(self, request: Request) -> str:
-        """Derives a stable client key from API Key header or validated client IP."""
-        api_key = request.headers.get("X-API-Key")
-        if api_key:
-            return f"apikey:{api_key.strip()}"
+        """Known API keys get their own bucket; everyone else is limited by IP."""
+        api_key = (request.headers.get("X-API-Key") or "").strip()
+        if api_key and api_key in settings.api_key_set:
+            return f"apikey:{api_key}"
+        return f"ip:{extract_client_ip(request)}"
 
-        client_ip = extract_client_ip(request)
-        return f"ip:{client_ip}"
+    async def _check(self, client_id: str) -> Optional[tuple[bool, int, int, float]]:
+        """Returns (allowed, limit, remaining, retry_after), or None if Redis is unavailable.
 
-    async def _check_token_bucket(self, client_id: str) -> tuple[bool, int, float]:
-        """Runs the atomic token bucket Lua script in Redis."""
-        key = f"rate_limit:tb:{client_id}"
-        capacity = settings.RATE_LIMIT_CAPACITY
-        refill_rate = settings.RATE_LIMIT_REFILL_RATE
-        now = time.time()
+        Both scripts use the Redis clock, so API nodes with slightly different
+        clocks cannot hand out extra tokens.
+        """
+        shard = sharded_cache_manager.get_manager_for_key(client_id)
+        if not shard.circuit_breaker.can_execute():
+            return None
 
-        redis = await sharded_cache_manager.get_client_for_key(client_id)
-        result = await redis.eval(
-            TOKEN_BUCKET_LUA,
-            1,
-            key,
-            capacity,
-            refill_rate,
-            now
-        )
-        allowed = bool(result[0] == 1)
-        remaining = int(result[1])
-        retry_after = round(1.0 / refill_rate, 2) if not allowed else 0.0
-        return allowed, remaining, retry_after
+        try:
+            redis = await shard.get_client()
+            if settings.RATE_LIMIT_STRATEGY == "sliding_window":
+                limit = settings.RATE_LIMIT_MAX_REQUESTS
+                result = await redis.eval(
+                    SLIDING_WINDOW_LUA,
+                    1,
+                    f"rate_limit:sw:{client_id}",
+                    settings.RATE_LIMIT_WINDOW_SECONDS * 1000,
+                    limit,
+                    uuid.uuid4().hex,
+                )
+                wait = float(settings.RATE_LIMIT_WINDOW_SECONDS)
+            else:
+                limit = settings.RATE_LIMIT_CAPACITY
+                result = await redis.eval(
+                    TOKEN_BUCKET_LUA,
+                    1,
+                    f"rate_limit:tb:{client_id}",
+                    limit,
+                    settings.RATE_LIMIT_REFILL_RATE,
+                )
+                wait = round(1.0 / settings.RATE_LIMIT_REFILL_RATE, 2)
+        except Exception as e:
+            shard.circuit_breaker.record_failure(e)
+            logger.error(f"Rate limiter unavailable: {e}. Allowing request (fail-open).")
+            return None
 
-    async def _check_sliding_window(self, client_id: str) -> tuple[bool, int, float]:
-        """Runs the atomic sliding window counter Lua script in Redis."""
-        key = f"rate_limit:sw:{client_id}"
-        now_ms = int(time.time() * 1000)
-        window_ms = settings.RATE_LIMIT_WINDOW_SECONDS * 1000
-        max_requests = settings.RATE_LIMIT_MAX_REQUESTS
-
-        redis = await sharded_cache_manager.get_client_for_key(client_id)
-        result = await redis.eval(
-            SLIDING_WINDOW_LUA,
-            1,
-            key,
-            now_ms,
-            window_ms,
-            max_requests
-        )
-        allowed = bool(result[0] == 1)
-        remaining = max(0, int(result[1]))
-        retry_after = float(settings.RATE_LIMIT_WINDOW_SECONDS) if not allowed else 0.0
-        return allowed, remaining, retry_after
+        shard.circuit_breaker.record_success()
+        allowed = int(result[0]) == 1
+        return allowed, limit, max(0, int(result[1])), 0.0 if allowed else wait
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        # Check if route is exempt from rate limiting
-        path = request.url.path
-        if path in self.exempt_paths or path.startswith("/metrics"):
+        if request.url.path in self.exempt_paths:
             return await call_next(request)
 
         client_id = self._get_client_identifier(request)
-
-        try:
-            if settings.RATE_LIMIT_STRATEGY == "sliding_window":
-                allowed, remaining, retry_after = await self._check_sliding_window(client_id)
-                limit = settings.RATE_LIMIT_MAX_REQUESTS
-            else:
-                allowed, remaining, retry_after = await self._check_token_bucket(client_id)
-                limit = settings.RATE_LIMIT_CAPACITY
-
-            if not allowed:
-                # Track metric if Prometheus is enabled
-                from app.middleware.metrics import rate_limit_exceeded_counter
-                rate_limit_exceeded_counter.labels(client_id=client_id).inc()
-
-                return JSONResponse(
-                    status_code=429,
-                    content={
-                        "detail": "Too Many Requests. Rate limit exceeded.",
-                        "client_id": client_id,
-                        "retry_after_seconds": retry_after,
-                    },
-                    headers={
-                        "Retry-After": str(int(retry_after) or 1),
-                        "X-RateLimit-Limit": str(limit),
-                        "X-RateLimit-Remaining": "0",
-                    }
-                )
-
-            # Request is allowed, invoke downstream handler
-            response = await call_next(request)
-            response.headers["X-RateLimit-Limit"] = str(limit)
-            response.headers["X-RateLimit-Remaining"] = str(remaining)
-            return response
-
-        except Exception as e:
-            # Resilient fail-open: Do not block traffic if rate limiter backing fails
-            logger.error(f"Error during rate limit evaluation: {e}. Allowing request (fail-open).")
+        decision = await self._check(client_id)
+        if decision is None:
+            # Fail open: a Redis outage should not take redirects down with it
             return await call_next(request)
+
+        allowed, limit, remaining, retry_after = decision
+        if not allowed:
+            from app.middleware.metrics import rate_limit_exceeded_counter
+            rate_limit_exceeded_counter.labels(client_type=client_id.split(":", 1)[0]).inc()
+
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": "Too Many Requests. Rate limit exceeded.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={
+                    "Retry-After": str(max(1, math.ceil(retry_after))),
+                    "X-RateLimit-Limit": str(limit),
+                    "X-RateLimit-Remaining": "0",
+                },
+            )
+
+        response = await call_next(request)
+        response.headers["X-RateLimit-Limit"] = str(limit)
+        response.headers["X-RateLimit-Remaining"] = str(remaining)
+        return response

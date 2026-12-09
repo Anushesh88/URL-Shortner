@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 os.environ["APP_ENV"] = "testing"
 os.environ["RATE_LIMIT_CAPACITY"] = "5"
 os.environ["RATE_LIMIT_REFILL_RATE"] = "1.0"
+os.environ["API_KEYS"] = "test-client-burst,test-client-refill"
 
 from app.models.database import Base, get_db, get_read_db
 import app.models  # Ensures all models (URL, ClickAnalytics) are registered on Base.metadata

@@ -33,7 +33,7 @@ cache_operations_total = Counter(
 rate_limit_exceeded_counter = Counter(
     "rate_limit_exceeded_total",
     "Total requests throttled with 429 Too Many Requests",
-    ["client_id"],
+    ["client_type"],  # "ip" or "apikey"; never the raw IP or key
 )
 
 circuit_breaker_state_gauge = Gauge(
@@ -89,13 +89,12 @@ def get_prometheus_metrics_response() -> Response:
     from app.services.sharded_cache import sharded_cache_manager
     from app.services.circuit_breaker import redis_circuit_breaker
 
-    if sharded_cache_manager.node_clients:
-        for url, client_mgr in sharded_cache_manager.node_clients.items():
-            circuit_breaker_state_gauge.labels(name=client_mgr.circuit_breaker.name).set(
-                client_mgr.circuit_breaker.metric_value
-            )
-    else:
-        circuit_breaker_state_gauge.labels(name="redis_circuit").set(redis_circuit_breaker.metric_value)
+    for client_mgr in sharded_cache_manager.node_clients.values():
+        circuit_breaker_state_gauge.labels(name=client_mgr.circuit_breaker.name).set(
+            client_mgr.circuit_breaker.metric_value
+        )
+    # Breaker for the click stream connection
+    circuit_breaker_state_gauge.labels(name="redis_circuit").set(redis_circuit_breaker.metric_value)
 
     data = generate_latest()
     return Response(content=data, media_type=CONTENT_TYPE_LATEST)

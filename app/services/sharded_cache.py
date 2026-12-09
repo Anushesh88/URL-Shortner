@@ -47,10 +47,9 @@ class ShardedCacheManager:
         """Returns the specific Redis node URL mapped to this key by the hash ring."""
         return self.hash_ring.get_node(key)
 
-    async def get_client_for_key(self, key: str):
-        """Returns the raw async Redis client for the shard mapped to this key."""
-        client_mgr = self._get_client_for_key(key)
-        return await client_mgr.get_client()
+    def get_manager_for_key(self, key: str) -> CacheManager:
+        """Returns the shard (client and circuit breaker) mapped to this key."""
+        return self._get_client_for_key(key)
 
     def add_node(self, node_url: str):
         """Dynamically adds a Redis node to the sharded cluster."""

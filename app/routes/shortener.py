@@ -127,7 +127,7 @@ async def redirect_url(
                 await sharded_cache_manager.delete_url(code)
                 raise HTTPException(status_code=status.HTTP_410_GONE, detail="Short URL has expired.")
 
-        # Non-blocking click enqueue (off hot path)
+        # Queue the click; the database write happens in the worker
         await click_processor.enqueue_click(
             short_code=code,
             referrer=referrer,

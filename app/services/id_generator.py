@@ -33,8 +33,8 @@ class SnowflakeIDGenerator:
     - 10 bits: Machine/Worker ID (supports 1,024 independent server nodes)
     - 12 bits: Sequence counter (up to 4,096 IDs per millisecond per node)
     
-    This guarantees collision-free, coordination-free distributed ID generation
-    at 4+ million IDs/sec per node without database auto-increment lock contention.
+    IDs are unique without coordination as long as every running process has its
+    own worker ID. The format allows 4,096 IDs per millisecond per worker.
     """
 
     def __init__(self, worker_id: int = None, epoch: int = CUSTOM_EPOCH):
@@ -68,8 +68,9 @@ class SnowflakeIDGenerator:
                 drift = self.last_timestamp - ts
                 if drift < 5:
                     # Minor drift (NTP adjustment) - wait it out
-                    time.sleep(drift / 1000.0)
-                    ts = self._current_timestamp()
+                    while ts < self.last_timestamp:
+                        time.sleep(0.0005)
+                        ts = self._current_timestamp()
                 else:
                     raise ClockBackwardsError(
                         f"Clock moved backwards by {drift}ms! Refusing to generate ID."
