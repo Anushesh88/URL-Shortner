@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    name: Run Unit Tests & Benchmarks
+    name: Unit Tests
     runs-on: ubuntu-latest
     env:
       PYTHONPATH: .
@@ -43,6 +43,76 @@ jobs:
         run: |
           pytest -v --durations=10
 
-      - name: Run Benchmark Smoke Test
+  cluster:
+    name: Cluster Load, Rate Limit & Outage Tests
+    runs-on: ubuntu-latest
+    needs: test
+    defaults:
+      run:
+        shell: bash  # enables pipefail, so "| tee" cannot hide a failure
+    env:
+      LOADTEST: -f docker-compose.yml -f docker-compose.loadtest.yml
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install load test tools
+        run: pip install locust httpx
+
+      - name: Start cluster (Nginx, 2 API nodes, 2 Redis shards, PostgreSQL)
         run: |
-          python load_test/benchmark.py
+          docker compose $LOADTEST up -d --build
+          timeout 90 sh -c 'until curl -sf localhost/health/ready; do sleep 2; done'
+
+      - name: Load test (any non-201/302 response fails the job)
+        run: |
+          mkdir -p results
+          locust -f load_test/locustfile.py --headless -u 100 -r 50 -t 60s \
+            --host http://localhost --csv results/load --only-summary 2>&1 | tee results/summary.txt
+          { echo '```'; cat results/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Every redirect is counted exactly once
+        run: |
+          sql() { docker compose exec -T postgres psql -U postgres -d url_shortener -tAc "$1"; }
+          sent=$(awk '/GET \/\{code\}/ {print $4; exit}' results/summary.txt)
+          for i in $(seq 60); do
+            left=$(docker compose exec -T redis1 redis-cli xlen clicks:events | tr -d '\r')
+            [ "$left" = 0 ] && break; sleep 1
+          done
+          rows=$(sql "select count(*) from click_analytics")
+          total=$(sql "select sum(click_count) from urls")
+          echo "redirects measured=$sent, click rows=$rows, click_count total=$total, left in stream=$left"
+          # Requests in flight when Locust stops may be served but not measured
+          [ "$left" = 0 ] && [ "$rows" = "$total" ] && [ "$rows" -ge "$sent" ] && [ "$rows" -le $((sent + 100)) ]
+
+      - name: Rate limit holds across both API nodes
+        run: |
+          docker compose up -d --wait api1 api2
+          docker compose restart nginx
+          timeout 60 sh -c 'until curl -sf localhost/health/ready; do sleep 2; done'
+          python load_test/enforcement.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Redirects survive losing all of Redis
+        run: |
+          sleep 10  # refill the bucket
+          code=$(curl -sf localhost/shorten -H 'Content-Type: application/json' \
+            -d '{"long_url": "https://example.com/outage"}' | python -c 'import json,sys; print(json.load(sys.stdin)["short_code"])')
+          docker compose stop redis1 redis2
+          for i in $(seq 20); do
+            curl -s -o /dev/null -w '%{http_code} %{time_total}s\n' "localhost/$code"
+          done | tee results/outage.txt
+          [ "$(grep -c '^302' results/outage.txt)" = 20 ]
+
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --tail 80
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cluster-results
+          path: results

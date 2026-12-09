@@ -1,0 +1,10 @@
+# Raises the per-client limit so a load test from one machine measures the app,
+# not the rate limiter. Never use it for a real deployment:
+#   docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d --build
+services:
+  api1:
+    environment: &loadtest
+      RATE_LIMIT_CAPACITY: 1000000
+      RATE_LIMIT_REFILL_RATE: 1000000
+  api2:
+    environment: *loadtest

@@ -25,11 +25,12 @@ async def background_click_drainer():
     while True:
         try:
             await asyncio.sleep(settings.CLICK_FLUSH_INTERVAL)
-            await click_processor.process_batch(batch_size=settings.CLICK_BATCH_SIZE)
+            while await click_processor.process_batch(batch_size=settings.CLICK_BATCH_SIZE):
+                pass
         except asyncio.CancelledError:
             break
         except Exception as e:
-            logger.debug(f"Click drainer error: {e}")
+            logger.warning(f"Click drainer error: {e}")
 
 
 @asynccontextmanager
@@ -39,17 +40,18 @@ async def lifespan(app: FastAPI):
     await init_db()
 
     # Launch in-process click flusher task
-    drain_task = asyncio.create_task(background_click_drainer())
+    drain_task = asyncio.create_task(background_click_drainer()) if settings.RUN_CLICK_DRAINER else None
 
     yield
 
     # Shutdown
     logger.info("Shutting down application...")
-    drain_task.cancel()
-    try:
-        await drain_task
-    except asyncio.CancelledError:
-        pass
+    if drain_task:
+        drain_task.cancel()
+        try:
+            await drain_task
+        except asyncio.CancelledError:
+            pass
     await sharded_cache_manager.close()
     await cache_manager.close()
 
@@ -69,7 +71,6 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )

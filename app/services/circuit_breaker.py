@@ -34,6 +34,7 @@ class CircuitBreaker:
         self.failure_count = 0
         self.last_failure_time = 0.0
         self.last_state_change = time.time()
+        self.last_probe_time = 0.0
 
     def can_execute(self) -> bool:
         """Determines whether a call can be attempted based on current circuit state."""
@@ -49,12 +50,17 @@ class CircuitBreaker:
                 )
                 self.state = CircuitState.HALF_OPEN
                 self.last_state_change = now
+                self.last_probe_time = now
                 return True
             return False
 
         if self.state == CircuitState.HALF_OPEN:
-            # Only allow one test execution through
-            return True
+            # One probe at a time. If a probe never reports back (e.g. the request
+            # was cancelled), allow another after the recovery timeout.
+            if now - self.last_probe_time >= self.recovery_timeout:
+                self.last_probe_time = now
+                return True
+            return False
 
         return True
 

@@ -7,7 +7,8 @@ class ClickAnalytics(Base):
     __tablename__ = "click_analytics"
 
     id = Column(Integer().with_variant(BigInteger, "postgresql"), primary_key=True, autoincrement=True)
-    short_code = Column(String(10), index=True, nullable=False)
+    event_id = Column(String(32), unique=True, nullable=False)  # makes redelivered events harmless
+    short_code = Column(String(20), index=True, nullable=False)
     clicked_at = Column(DateTime(timezone=True), server_default=func.now(), default=lambda: datetime.now(timezone.utc), nullable=False)
     referrer = Column(String(255), nullable=True)
     user_agent = Column(String(255), nullable=True)

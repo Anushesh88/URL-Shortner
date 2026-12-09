@@ -2,6 +2,8 @@ import json
 import logging
 from typing import Any, Dict, Optional
 import redis.asyncio as aioredis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 
 from app.config import settings
 from app.services.circuit_breaker import CircuitBreaker, redis_circuit_breaker
@@ -26,14 +28,29 @@ class CacheManager:
         """Lazily initializes and returns an async Redis client, with fakeredis fallback ONLY in development/test."""
         if self._client is None:
             try:
-                client = aioredis.from_url(
+                # Blocking pool: a traffic spike waits briefly for a connection
+                # instead of erroring and tripping the circuit breaker.
+                pool = aioredis.BlockingConnectionPool.from_url(
                     self.redis_url,
                     encoding="utf-8",
                     decode_responses=True,
-                    socket_connect_timeout=1.0,
-                    socket_timeout=1.0,
+                    max_connections=settings.REDIS_MAX_CONNECTIONS,
+                    timeout=settings.REDIS_TIMEOUT_SECONDS,
+                    socket_connect_timeout=settings.REDIS_TIMEOUT_SECONDS,
+                    socket_timeout=settings.REDIS_TIMEOUT_SECONDS,
+                    # Fail fast; the circuit breaker handles repeated failures
+                    retry=Retry(NoBackoff(), 0),
                 )
-                await client.ping()
+                client = aioredis.Redis.from_pool(pool)
+                try:
+                    await client.ping()
+                except BaseException:
+                    await client.aclose()
+                    raise
+                if self._client is not None:
+                    # Another request connected while we were waiting
+                    await client.aclose()
+                    return self._client
                 self._client = client
                 self._is_fake = False
                 logger.info(f"Connected to live Redis at {self.redis_url}")
@@ -43,6 +60,8 @@ class CacheManager:
                         f"Could not connect to Redis at {self.redis_url}: {e}. "
                         f"APP_ENV='{settings.APP_ENV}' permits in-memory FakeRedis fallback for local dev/testing."
                     )
+                    if self._client is not None:
+                        return self._client
                     import fakeredis.aioredis as fake_aioredis
                     self._client = fake_aioredis.FakeRedis(decode_responses=True)
                     self._is_fake = True
@@ -64,10 +83,9 @@ class CacheManager:
         try:
             client = await self.get_client()
             raw_data = await client.get(key)
-            if raw_data:
-                self.circuit_breaker.record_success()
-                return json.loads(raw_data)
-            return None
+            # A miss is still a healthy response from Redis
+            self.circuit_breaker.record_success()
+            return json.loads(raw_data) if raw_data else None
         except Exception as e:
             self.circuit_breaker.record_failure(e)
             logger.warning(f"Cache lookup failed for key {key}: {e}. Falling back to DB.")

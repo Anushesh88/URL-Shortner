@@ -3,7 +3,7 @@ import pytest
 from httpx import AsyncClient
 from app.config import settings
 from app.services.circuit_breaker import CircuitBreaker, CircuitState, redis_circuit_breaker
-from app.services.cache import CacheManager
+from app.services.cache import CacheManager, cache_manager
 from app.services.sharded_cache import sharded_cache_manager
 
 
@@ -91,3 +91,37 @@ async def test_production_env_refuses_fakeredis_and_trips_circuit_breaker():
     finally:
         settings.APP_ENV = original_env
         settings.ALLOW_FAKE_REDIS = original_allow
+
+
+def test_half_open_allows_one_probe_at_a_time():
+    cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0.2)
+    cb.record_failure()
+    time.sleep(0.25)
+    assert cb.can_execute() is True
+    assert cb.can_execute() is False
+    # A probe that never reports back must not block recovery forever
+    time.sleep(0.25)
+    assert cb.can_execute() is True
+
+
+@pytest.mark.asyncio
+async def test_redirects_work_when_redis_is_unreachable(client: AsyncClient, monkeypatch):
+    """Full request path in production mode with no Redis: limiter, cache and click queue."""
+    target_url = "https://example.com/outage"
+    code = (await client.post("/shorten", json={"long_url": target_url})).json()["short_code"]
+
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    managers = [cache_manager, *sharded_cache_manager.node_clients.values()]
+    for manager in managers:
+        monkeypatch.setattr(manager, "_client", None)
+        monkeypatch.setattr(manager, "redis_url", "redis://127.0.0.1:59999/0")
+
+    for _ in range(8):
+        res = await client.get(f"/{code}", follow_redirects=False)
+        assert res.status_code == 302
+        assert res.headers["location"] == target_url
+
+    assert all(m.circuit_breaker.state == CircuitState.OPEN for m in managers)
+    start = time.perf_counter()
+    await client.get(f"/{code}", follow_redirects=False)
+    assert time.perf_counter() - start < 0.3  # open breakers skip Redis entirely

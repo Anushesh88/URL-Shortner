@@ -1,4 +1,5 @@
 import asyncio
+import time
 import pytest
 from httpx import AsyncClient
 from app.config import settings
@@ -141,3 +142,54 @@ async def test_spoofed_x_forwarded_for_from_untrusted_peer_cannot_bypass_rate_li
         )
         assert throttled_res.status_code == 429
         assert "Rate limit exceeded" in throttled_res.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_burst_allows_exactly_capacity(client: AsyncClient):
+    start = time.perf_counter()
+    responses = await asyncio.gather(*(client.get("/missing", follow_redirects=False) for _ in range(100)))
+    refilled = int(time.perf_counter() - start) + 1
+
+    allowed = sum(r.status_code == 404 for r in responses)
+    throttled = sum(r.status_code == 429 for r in responses)
+    assert allowed + throttled == 100
+    assert 5 <= allowed <= 5 + refilled
+
+
+@pytest.mark.asyncio
+async def test_invented_api_keys_do_not_bypass_limit(client: AsyncClient):
+    statuses = [
+        (await client.get("/missing", headers={"X-API-Key": f"made-up-{i}"})).status_code for i in range(15)
+    ]
+    assert 429 in statuses
+
+
+@pytest.mark.asyncio
+async def test_sliding_window_counts_requests_in_same_millisecond(client: AsyncClient, monkeypatch):
+    monkeypatch.setattr(settings, "RATE_LIMIT_STRATEGY", "sliding_window")
+    monkeypatch.setattr(settings, "RATE_LIMIT_MAX_REQUESTS", 5)
+    responses = await asyncio.gather(*(client.get("/missing") for _ in range(30)))
+    assert sum(r.status_code == 404 for r in responses) == 5
+
+
+@pytest.mark.asyncio
+async def test_crashing_handler_runs_only_once():
+    """The limiter used to catch handler errors and run the handler a second time."""
+    from fastapi import FastAPI
+    from httpx import ASGITransport
+    from app.middleware.rate_limiter import RateLimitMiddleware
+
+    calls = 0
+    broken_app = FastAPI()
+    broken_app.add_middleware(RateLimitMiddleware)
+
+    @broken_app.post("/crash")
+    async def crash():
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("boom")
+
+    transport = ASGITransport(app=broken_app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        assert (await ac.post("/crash")).status_code == 500
+    assert calls == 1
