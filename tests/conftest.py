@@ -23,25 +23,28 @@ from app.main import app
 from sqlalchemy.pool import StaticPool
 
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
-
-test_engine = create_async_engine(
-    TEST_DB_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-    echo=False,
-)
-TestSessionLocal = async_sessionmaker(
-    bind=test_engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-)
-cp_module.AsyncSessionLocal = TestSessionLocal
+TestSessionLocal = None
 
 
 @pytest_asyncio.fixture(scope="function", autouse=True)
 async def setup_test_database():
-    """Ensures in-memory database tables exist and dependency overrides are active for all tests."""
-    async with test_engine.begin() as conn:
+    """Gives every test its own in-memory database.
+
+    A fresh engine per test keeps connections on the test's own event loop. With
+    one shared engine, a request still closing its session when a test ended left
+    the shared connection locked by a loop that no longer exists.
+    """
+    global TestSessionLocal
+    engine = create_async_engine(
+        TEST_DB_URL,
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        echo=False,
+    )
+    TestSessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    cp_module.AsyncSessionLocal = TestSessionLocal
+
+    async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
     async def override_get_db():
@@ -54,8 +57,7 @@ async def setup_test_database():
     yield
 
     app.dependency_overrides.clear()
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
 
 
 @pytest_asyncio.fixture(scope="function")
